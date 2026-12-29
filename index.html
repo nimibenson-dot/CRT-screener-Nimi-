@@ -14,6 +14,7 @@ nav{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
 button{font:inherit;padding:8px 14px;border:1px solid var(--line);border-radius:8px;background:none;color:var(--fg)}
 button[aria-pressed=true]{background:var(--pick);color:var(--bg)}
 article{padding:14px 0;border-top:1px solid var(--line)}
+summary{padding:10px 0;font-weight:600}
 .up b{color:var(--up)}.dn b{color:var(--dn)}
 .top{display:flex;justify-content:space-between;font-size:17px}
 .rule{position:relative;height:6px;margin:12px 0 6px;background:var(--line);border-radius:3px}
@@ -29,6 +30,7 @@ article{padding:14px 0;border-top:1px solid var(--line)}
 <nav id="min"></nav>
 <nav id="trend"></nav>
 <p id="stats"></p>
+<div id="history"></div>
 <p id="alerts" role="alert"></p>
 <main id="list"></main>
 <p><small>A setup is a candle that breaks the previous candle’s high or low, then returns inside it. Signals are not advice. Check prices with your broker before trading.</small></p>
@@ -66,9 +68,22 @@ function record(found,frame){
   log=log.slice(-500);
 }
 function stats(){
-  const w=log.filter(e=>e.result==='win'),l=log.filter(e=>e.result==='loss').length,open=log.filter(e=>!e.result).length;
-  const net=w.reduce((t,e)=>t+e.r,0)-l;
-  $('stats').textContent=`Tracked: ${w.length} hit target, ${l} hit stop, ${open} open. Net ${net.toFixed(1)}R before spread.`;
+  const wins=log.filter(e=>e.result==='win'),losses=log.filter(e=>e.result==='loss');
+  const open=log.filter(e=>!e.result).length;
+  const net=wins.reduce((t,e)=>t+e.r,0)-losses.length;
+  $('stats').textContent=`Tracked: ${wins.length} hit target, ${losses.length} hit stop, ${open} open. Net ${net.toFixed(1)}R before spread.`;
+  const box=$('history');
+  const shown=[...box.querySelectorAll('details')].map(d=>d.open);
+  const names={900:'15 min',3600:'1 hour',14400:'4-hour',86400:'Daily'};
+  const row=e=>{
+    const d=e.up?'▲ Buy':'▼ Sell';
+    const when=new Date(e.epoch*1000).toLocaleString([],{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
+    const res=e.result==='win'?'+'+e.r.toFixed(1)+'R':'-1.0R';
+    const f=v=>+v.toFixed(5);
+    return `<article class="${e.result==='win'?'up':'dn'}"><div class="top"><strong>${e.pair} ${d}</strong><b>${res}</b></div><small>${names[e.tf]}, ${when}. Stop ${f(e.stop)}, target ${f(e.target)}</small></article>`;
+  };
+  const section=(title,list,i)=>`<details ${shown[i]?'open':''}><summary>${title} (${list.length})</summary>${[...list].sort((a,b)=>b.epoch-a.epoch).map(row).join('')||'<p>None yet.</p>'}</details>`;
+  box.innerHTML=section('Hit target',wins,0)+section('Hit stop',losses,1);
 }
 function scan(pair,c){
   const out=[],n=c.length;
