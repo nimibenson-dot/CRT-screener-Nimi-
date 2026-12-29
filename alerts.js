@@ -13,8 +13,8 @@ async function send(text){
 function candles(symbol,granularity){
   return new Promise((res,rej)=>{
     const ws=new WebSocket('wss://api.derivws.com/trading/v1/options/ws/public');
-    const t=setTimeout(()=>{ws.close();rej(new Error('Deriv timed out'))},20000);
-    ws.onopen=()=>ws.send(JSON.stringify({ticks_history:symbol,style:'candles',granularity,count:30,end:'latest'}));
+    const t=setTimeout(()=>{ws.close();rej(new Error('Deriv timed out'))},30000);
+    ws.onopen=()=>ws.send(JSON.stringify({ticks_history:symbol,style:'candles',granularity,count:5000,end:'latest'}));
     ws.onerror=()=>{clearTimeout(t);rej(new Error('Could not connect to Deriv'))};
     ws.onmessage=e=>{clearTimeout(t);ws.close();const m=JSON.parse(e.data);m.candles?res(m.candles):rej(new Error(m.error?.message||'No candles'))};
   });
@@ -43,12 +43,32 @@ function setup(c,spread){
   if(!(risk>=MIN_STOP*range&&r>=MIN_R))return null;
   return {up,stop,target,now,r,epoch:b.epoch,from:x.epoch};
 }
-function finished(o,c){
-  if(Date.now()/1000-o.from>30*o.g)return true;
-  const spread=SPREAD[o.symbol];
-  return c.some(k=>k.epoch>=o.from&&(o.up
-    ?(+k.low<=o.stop||+k.high>=o.target)
-    :(+k.high+spread>=o.stop||+k.low+spread<=o.target)));
+function result(o,c){
+  const sp=SPREAD[o.symbol];
+  for(const k of c){
+    if(k.epoch<o.from)continue;
+    const lost=o.up?+k.low<=o.stop:+k.high+sp>=o.stop;
+    const won=o.up?+k.high>=o.target:+k.low+sp<=o.target;
+    if(lost&&won)return 'UNCLEAR (both levels hit in one candle)';
+    if(lost)return 'LOST (stop hit)';
+    if(won)return 'WON (target hit)';
+  }
+  return Date.now()/1000-o.from>30*o.g?'EXPIRED':null;
+}
+function history(c,symbol,g,up){
+  let n=0,wins=0,sum=0;
+  for(let i=16;i<c.length;i++){
+    const p=c[i].open,x={epoch:c[i].epoch,high:p,low:p,close:p};
+    const s=setup([...c.slice(i-16,i),x],SPREAD[symbol]);
+    if(!s||s.up!==up)continue;
+    const out=result({symbol,g,up,stop:s.stop,target:s.target,from:s.from},c.slice(i,i+30));
+    if(!out)continue;
+    n++;
+    if(out.startsWith('WON')){wins++;sum+=s.r}else sum-=1;
+  }
+  if(!n)return 'Past win rate: no history';
+  const avg=sum/n;
+  return `Past win rate: ${Math.round(100*wins/n)}% (${wins} of ${n})\nPast average: ${avg>0?'+':''}${avg.toFixed(2)}R per trade${n<30?'\nToo few trades to trust':''}`;
 }
 (async()=>{
   if(!token||!chat)throw new Error('Add both secrets first');
@@ -63,11 +83,16 @@ function finished(o,c){
     total++;
     try{
       const c=await candles(symbol,+g);
-      open=open.filter(o=>o.symbol!==symbol||!finished(o,c));
+      const dp=symbol==='frxXAUUSD'?2:5;
+      for(const o of open.filter(o=>o.symbol===symbol&&o.g===+g)){
+        const out=result(o,c);
+        if(!out)continue;
+        await send(`${name} ${label} ${o.up?'BUY':'SELL'}: ${out}\nStop ${o.stop.toFixed(dp)}\nTarget ${o.target}`);
+        open=open.filter(x=>x!==o);
+      }
       const s=setup(c,SPREAD[symbol]),key=s&&`${symbol}-${g}-${s.epoch}`;
       if(!s||sent.includes(key)||open.some(o=>o.symbol===symbol&&o.up===s.up))continue;
-      const dp=symbol==='frxXAUUSD'?2:5;
-      await send(`${name} ${label}: ${s.up?'BUY':'SELL'}\nPrice ${s.now}\nStop ${s.stop.toFixed(dp)}\nTarget ${s.target}\n${s.r.toFixed(1)}R`);
+      await send(`${name} ${label}: ${s.up?'BUY':'SELL'}\nPrice ${s.now}\nStop ${s.stop.toFixed(dp)}\nTarget ${s.target}\n${s.r.toFixed(1)}R\n${history(c,symbol,+g,s.up)}`);
       sent.push(key);
       open.push({symbol,g:+g,up:s.up,stop:s.stop,target:s.target,from:s.from});
     }catch(e){failed++;console.error(name,label,e.message)}
