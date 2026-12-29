@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CRT scanner</title>
+<style>
+:root{color-scheme:light;--bg:#f3f5f7;--fg:#14202b;--mute:#5d6b78;--line:#d5dce3;--up:#08775a;--dn:#b8324b;--pick:#14202b}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#101a24;--fg:#e8eef3;--mute:#93a3b1;--line:#263746;--up:#45d0a6;--dn:#ff7d93;--pick:#e8eef3}}
+body{margin:0 auto;max-width:640px;padding:16px;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,sans-serif}
+h1{margin:0 0 4px;font-size:24px}
+p,small{color:var(--mute)}
+nav{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+button{font:inherit;padding:8px 14px;border:1px solid var(--line);border-radius:8px;background:none;color:var(--fg)}
+button[aria-pressed=true]{background:var(--pick);color:var(--bg)}
+article{padding:14px 0;border-top:1px solid var(--line)}
+.up b{color:var(--up)}.dn b{color:var(--dn)}
+.top{display:flex;justify-content:space-between;font-size:17px}
+.rule{position:relative;height:6px;margin:12px 0 6px;background:var(--line);border-radius:3px}
+.rule i{position:absolute;top:-4px;width:3px;height:14px;background:var(--fg)}
+.ends{display:flex;justify-content:space-between;font-size:13px;color:var(--mute)}
+</style>
+</head>
+<body>
+<h1>CRT scanner</h1>
+<p id="status" role="status">Connecting to Deriv…</p>
+<nav id="group"></nav>
+<nav id="tf"></nav>
+<nav id="min"></nav>
+<nav id="trend"></nav>
+<p id="stats"></p>
+<p id="alerts" role="alert"></p>
+<main id="list"></main>
+<p><small>A setup is a candle that breaks the previous candle’s high or low, then returns inside it. Signals are not advice. Check prices with your broker before trading.</small></p>
+<script>
+const PAIRS='EURUSD GBPUSD USDJPY USDCHF USDCAD AUDUSD NZDUSD EURGBP EURJPY EURCHF EURCAD EURAUD EURNZD GBPJPY GBPCHF GBPCAD GBPAUD GBPNZD AUDJPY AUDCAD AUDCHF AUDNZD NZDJPY USDMXN'.split(' ');
+const METALS={XAUUSD:'Gold',XAGUSD:'Silver',XPTUSD:'Platinum',XPDUSD:'Palladium'};
+const INDICES={OTC_SPC:'US 500',OTC_NDX:'US Tech 100',OTC_DJI:'Wall Street 30',OTC_FTSE:'UK 100',OTC_GDAXI:'Germany 40',OTC_FCHI:'France 40',OTC_SX5E:'Euro 50',OTC_N225:'Japan 225',OTC_HSI:'Hong Kong 50',OTC_AS51:'Australia 200'};
+const SYMS=[...PAIRS.map(p=>['frx'+p,p,'fx']),...Object.entries(METALS).map(([k,v])=>['frx'+k,v,'metal']),...Object.entries(INDICES).map(([k,v])=>[k,v,'index'])];
+let group='all',watch=new Set(),seen=new Set();
+try{watch=new Set(JSON.parse(localStorage.getItem('crtWatch'))||[])}catch{}
+const URL_='wss://api.derivws.com/trading/v1/options/ws/public';
+const $=id=>document.getElementById(id);
+let tf=86400,minR=0,results=[],busy=false,stopRun=()=>{};
+
+let trendOnly=false,last=0,lastSlot=0,log=[];
+try{log=JSON.parse(localStorage.getItem('crtLog'))||[]}catch{}
+const HIGHER={900:14400,3600:86400,14400:86400};
+const trend=c=>{const x=c.slice(-21,-1).map(k=>+k.close);return x.length<20?0:Math.sign(x[19]-x.reduce((a,b)=>a+b)/20)};
+function settle(entries,pair,frame,c){
+  for(const e of entries){
+    if(e.result||e.pair!==pair||e.tf!==frame)continue;
+    if(+c[0].epoch>e.epoch){e.result='expired';continue}
+    for(const k of c){
+      if(+k.epoch<=e.epoch)continue;
+      if(e.up?+k.low<=e.stop:+k.high>=e.stop){e.result='loss';break}
+      if(e.up?+k.high>=e.target:+k.low<=e.target){e.result='win';break}
+    }
+  }
+}
+function record(found,frame){
+  for(const x of found){
+    if(x.forming||log.some(e=>e.pair===x.pair&&e.tf===frame&&e.epoch===x.epoch))continue;
+    log.push({pair:x.pair,tf:frame,epoch:x.epoch,up:x.up,stop:x.stop,target:x.target,r:x.r});
+  }
+  log=log.slice(-500);
+}
+function stats(){
+  const w=log.filter(e=>e.result==='win'),l=log.filter(e=>e.result==='loss').length,open=log.filter(e=>!e.result).length;
+  const net=w.reduce((t,e)=>t+e.r,0)-l;
+  $('stats').textContent=`Tracked: ${w.length} hit target, ${l} hit stop, ${open} open. Net ${net.toFixed(1)}R before spread.`;
+}
+function scan(pair,c){
+  const out=[],n=c.length;
+  if(n<3)return out;
+  const now=+c[n-1].close;
+  for(const forming of [false,true]){
+    const i=forming?n-1:n-2,a=c[i-1],b=c[i];
+    const ah=+a.high,al=+a.low,bh=+b.high,bl=+b.low,close=+b.close;
+    const up=bl<al&&bh<=ah&&close>al;
+    const dn=bh>ah&&bl>=al&&close<ah;
+    if(!up&&!dn)continue;
+    const stop=up?bl:bh,target=up?ah:al;
+    if(!forming){
+      const x=c[n-1];
+      if(up?(+x.low<=stop||+x.high>=target):(+x.high>=stop||+x.low<=target))continue;
+    }
+    const risk=up?now-stop:stop-now,reward=up?target-now:now-target;
+    if(risk<=0||reward<=0)continue;
+    const recent=c.slice(-15,-1),avg=recent.reduce((t,k)=>t+(+k.high-+k.low),0)/recent.length;
+    out.push({pair,up,forming,stop,target,now,r:reward/risk,epoch:+b.epoch,tight:risk<avg/4});
+  }
+  return out;
+}
+
+function draw(){
+  stats();
+  const list=$('list');list.innerHTML='';
+  const rows=results.filter(s=>s.r>=minR&&(!trendOnly||s.withTrend)&&(group==='all'||(group==='watch'?watch.has(s.pair):s.kind===group))).sort((a,b)=>a.forming-b.forming||b.r-a.r);
+  if(!rows.length){list.textContent=busy?'Scanning…':'No setups match. Try the other timeframe or a lower minimum.';return}
+  for(const s of rows){
+    const f=v=>v.toFixed(s.now>1000?2:s.now>10?3:5);
+    const pos=Math.abs(s.now-s.stop)/Math.abs(s.target-s.stop)*100;
+    list.insertAdjacentHTML('beforeend',`<article class="${s.up?'up':'dn'}">
+<div class="top"><strong>${s.pair}</strong><b>${s.up?'▲ Buy':'▼ Sell'} ${s.r.toFixed(1)}R</b></div>
+<small>${s.withTrend?'With the higher trend. ':'Not backed by the higher trend. '}${s.tight?'⚠ Very tight stop. ':''}${s.forming?'Forming, can still disappear':'Confirmed on the last closed candle'}. Price ${f(s.now)}</small>
+<div class="rule"><i style="left:${pos}%"></i></div>
+<div class="ends"><span>Stop ${f(s.stop)}</span><span>Target ${f(s.target)}</span></div>
+<p><button data-p="${s.pair}" aria-pressed="${watch.has(s.pair)}">${watch.has(s.pair)?'Watching':'Watch'}</button></p></article>`);
+  }
+}
+
+function run(){
+  stopRun();
+  busy=true;results=[];draw();
+  const want=tf,ws=new WebSocket(URL_);
+  let i=0,ok=0,timer,done=false,candles;
+  last=Date.now();lastSlot=Math.floor((last/1000-10)/want);
+  stopRun=()=>{done=true;clearTimeout(timer);ws.close()};
+  const finish=()=>{
+    if(done)return;
+    busy=false;stopRun();
+    $('status').textContent=ok?`${ok} of ${SYMS.length} markets checked at ${new Date().toLocaleTimeString()}. Rechecks every 5 minutes and after each candle closes.`:'Could not get prices from Deriv. Check your connection, turn off any ad blocker or VPN, then tap a timeframe.';
+    draw();
+  };
+  const next=()=>{
+    clearTimeout(timer);
+    if(i>=SYMS.length)return finish();
+    timer=setTimeout(finish,15000);
+    $('status').textContent=`Checking ${SYMS[i][1]} (${i+1} of ${SYMS.length})`;
+    ws.send(JSON.stringify({ticks_history:SYMS[i][0],style:'candles',granularity:want,count:200,end:'latest',req_id:i+1}));
+  };
+  timer=setTimeout(finish,15000);
+  ws.onopen=next;
+  ws.onerror=ws.onclose=finish;
+  ws.onmessage=e=>{
+    if(done)return;
+    const m=JSON.parse(e.data);
+    let dir;
+    if(m.req_id===i+1){
+      candles=m.candles;
+      if(candles&&candles.length&&HIGHER[want]){
+        ws.send(JSON.stringify({ticks_history:SYMS[i][0],style:'candles',granularity:HIGHER[want],count:25,end:'latest',req_id:1001+i}));
+        return;
+      }
+      dir=candles?trend(candles):0;
+    }else if(m.req_id===1001+i)dir=trend(m.candles||[]);
+    else return;
+    if(candles&&candles.length){
+      ok++;
+      const name=SYMS[i][1];
+      const found=scan(name,candles).map(x=>({...x,kind:SYMS[i][2],withTrend:dir===(x.up?1:-1)}));
+      settle(log,name,want,candles);record(found,want);
+      try{localStorage.setItem('crtLog',JSON.stringify(log))}catch{}
+      results.push(...found);found.forEach(alertFor);
+    }
+    i++;draw();next();
+  };
+}
+
+function alertFor(s){
+  const key=[tf,s.pair,s.up,s.stop,s.forming].join();
+  if(!watch.has(s.pair)||seen.has(key))return;
+  seen.add(key);
+  const text=`${s.pair}: ${s.up?'buy':'sell'} setup ${s.forming?'forming':'confirmed'} (${({900:'15 min',3600:'1 hour',14400:'4-hour',86400:'daily'})[tf]})`;
+  $('alerts').textContent=text;
+  navigator.vibrate?.(200);
+  try{if(Notification.permission==='granted')new Notification(text)}catch{}
+}
+$('list').onclick=e=>{
+  const p=e.target.dataset.p;if(!p)return;
+  if(watch.has(p))watch.delete(p);else{watch.add(p);try{Notification.requestPermission()}catch{}}
+  try{localStorage.setItem('crtWatch',JSON.stringify([...watch]))}catch{}
+  draw();
+};
+
+function choices(id,items,get,set){
+  const box=$(id);
+  for(const [label,v] of items){
+    const b=document.createElement('button');
+    b.textContent=label;b.setAttribute('aria-pressed',v===get());
+    b.onclick=()=>{[...box.children].forEach(x=>x.setAttribute('aria-pressed',x===b));set(v)};
+    box.append(b);
+  }
+}
+choices('group',[['All','all'],['Watchlist','watch'],['Forex','fx'],['Metals','metal'],['Indices','index']],()=>group,v=>{group=v;draw()});
+choices('trend',[['Any trend',false],['With trend only',true]],()=>trendOnly,v=>{trendOnly=v;draw()});
+choices('tf',[['15 min',900],['1 hour',3600],['4-hour',14400],['Daily',86400]],()=>tf,v=>{tf=v;run()});
+choices('min',[['All',0],['1R or more',1],['2R or more',2]],()=>minR,v=>{minR=v;draw()});
+run();
+setInterval(()=>{if(!busy&&(Date.now()-last>=300000||Math.floor((Date.now()/1000-10)/tf)!==lastSlot))run()},10000);
+</script>
+</body>
+</html>
