@@ -1,10 +1,13 @@
 const fs=require('fs');
 const {TELEGRAM_BOT_TOKEN:token,TELEGRAM_CHAT_ID:chat,TEST}=process.env;
-const MARKETS={frxEURUSD:'EURUSD',frxGBPUSD:'GBPUSD',frxXAUUSD:'Gold'};
+const MARKETS={frxEURUSD:'EURUSD',frxGBPUSD:'GBPUSD',frxXAUUSD:'Gold',cryBTCUSD:'Bitcoin',cryETHUSD:'Ethereum'};
 const FRAMES={3600:'1-hour',14400:'4-hour'};
 // Estimates: change to match your broker
-const SPREAD={frxEURUSD:0.0001,frxGBPUSD:0.00015,frxXAUUSD:0.35};
+const SPREAD={frxEURUSD:0.0001,frxGBPUSD:0.00015,frxXAUUSD:0.35,cryBTCUSD:30,cryETHUSD:2};
 const BUFFER=0.2,MIN_STOP=0.5,MIN_R=1.5;
+const dp=s=>s.startsWith('frx')&&s!=='frxXAUUSD'?5:2;
+const lagos=t=>new Date(t*1000).toLocaleString('en-GB',{timeZone:'Africa/Lagos',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
+const span=s=>{const m=Math.max(0,Math.round(s/60));return m<60?`${m}m`:`${Math.floor(m/60)}h ${m%60}m`};
 
 async function send(text){
   const r=await fetch(`https://api.telegram.org/bot${token}/sendMessage`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({chat_id:chat,text})});
@@ -37,11 +40,12 @@ function setup(c,spread){
   if(up?(+x.low<=wick||+x.high>=target):(+x.high>=wick||+x.low<=target))return null;
   const range=atr(c.slice(0,-1));
   const stop=up?wick-BUFFER*range:wick+BUFFER*range+spread;
-  const risk=up?now+spread-stop:stop-now;
-  const reward=up?target-now-spread:now-target;
+  const entry=up?now+spread:now;
+  const risk=Math.abs(entry-stop);
+  const reward=up?target-entry:now-target;
   const r=reward/risk;
-  if(!(risk>=MIN_STOP*range&&r>=MIN_R))return null;
-  return {up,stop,target,now,r,epoch:b.epoch,from:x.epoch};
+  if(!((up?entry>stop:stop>entry)&&risk>=MIN_STOP*range&&r>=MIN_R))return null;
+  return {up,stop,target,now,entry,risk,reward,r,epoch:b.epoch,from:x.epoch};
 }
 function result(o,c){
   const sp=SPREAD[o.symbol];
@@ -49,11 +53,12 @@ function result(o,c){
     if(k.epoch<o.from)continue;
     const lost=o.up?+k.low<=o.stop:+k.high+sp>=o.stop;
     const won=o.up?+k.high>=o.target:+k.low+sp<=o.target;
-    if(lost&&won)return 'UNCLEAR (both levels hit in one candle)';
-    if(lost)return 'LOST (stop hit)';
-    if(won)return 'WON (target hit)';
+    if(lost&&won)return {text:'UNCLEAR (both levels hit in one candle)',time:k.epoch};
+    if(lost)return {text:'LOST (stop hit)',time:k.epoch};
+    if(won)return {text:'WON (target hit)',time:k.epoch};
   }
-  return Date.now()/1000-o.from>30*o.g?'EXPIRED':null;
+  const end=o.from+30*o.g;
+  return Date.now()/1000>end?{text:'EXPIRED',time:end}:null;
 }
 function history(c,symbol,g,up){
   let n=0,wins=0,sum=0;
@@ -64,7 +69,7 @@ function history(c,symbol,g,up){
     const out=result({symbol,g,up,stop:s.stop,target:s.target,from:s.from},c.slice(i,i+30));
     if(!out)continue;
     n++;
-    if(out.startsWith('WON')){wins++;sum+=s.r}else sum-=1;
+    if(out.text.startsWith('WON')){wins++;sum+=s.r}else sum-=1;
   }
   if(!n)return 'Past win rate: no history';
   const avg=sum/n;
@@ -79,24 +84,35 @@ function history(c,symbol,g,up){
     if(Array.isArray(d))sent=d;else({sent,open}=d);
   }catch{}
   let failed=0,total=0;
-  for(const [symbol,name] of Object.entries(MARKETS))for(const [g,label] of Object.entries(FRAMES)){
-    total++;
+  for(const [symbol,name] of Object.entries(MARKETS)){
+    const d=dp(symbol);
+    // Check open trades on 5-minute candles for closer hit times
     try{
-      const c=await candles(symbol,+g);
-      const dp=symbol==='frxXAUUSD'?2:5;
-      for(const o of open.filter(o=>o.symbol===symbol&&o.g===+g)){
-        const out=result(o,c);
-        if(!out)continue;
-        await send(`${name} ${label} ${o.up?'BUY':'SELL'}: ${out}\nStop ${o.stop.toFixed(dp)}\nTarget ${o.target}`);
-        open=open.filter(x=>x!==o);
+      if(open.some(o=>o.symbol===symbol)){
+        const fine=await candles(symbol,300);
+        for(const o of open.filter(o=>o.symbol===symbol)){
+          const out=result(o,fine);
+          if(!out)continue;
+          const risk=o.risk?`\nEntry ${o.entry.toFixed(d)}\nIntended risk ${o.risk.toFixed(d)} (1R), reward ${o.r.toFixed(1)}R`:'';
+          const at=o.at||o.from;
+          await send(`${name} ${FRAMES[o.g]} ${o.up?'BUY':'SELL'}: ${out.text}${risk}\nStop ${o.stop.toFixed(d)}\nTarget ${o.target}\nSignal ${lagos(at)}\n${out.text==='EXPIRED'?'Expired':'Hit about'} ${lagos(out.time)} (after ${span(out.time-at)})`);
+          open=open.filter(x=>x!==o);
+        }
       }
-      const s=setup(c,SPREAD[symbol]),key=s&&`${symbol}-${g}-${s.epoch}`;
-      console.log(name,label,s?'setup found':'no setup',c.length,'candles');
-      if(!s||sent.includes(key)||open.some(o=>o.symbol===symbol&&o.up===s.up))continue;
-      await send(`${name} ${label}: ${s.up?'BUY':'SELL'}\nPrice ${s.now}\nStop ${s.stop.toFixed(dp)}\nTarget ${s.target}\n${s.r.toFixed(1)}R\n${history(c,symbol,+g,s.up)}`);
-      sent.push(key);
-      open.push({symbol,g:+g,up:s.up,stop:s.stop,target:s.target,from:s.from});
-    }catch(e){failed++;console.error(name,label,e.message)}
+    }catch(e){console.error(name,'open trades',e.message)}
+    for(const [g,label] of Object.entries(FRAMES)){
+      total++;
+      try{
+        const c=await candles(symbol,+g);
+        const s=setup(c,SPREAD[symbol]),key=s&&`${symbol}-${g}-${s.epoch}`;
+        console.log(name,label,s?'setup found':'no setup',c.length,'candles');
+        if(!s||sent.includes(key)||open.some(o=>o.symbol===symbol&&o.up===s.up))continue;
+        const at=Math.floor(Date.now()/1000);
+        await send(`${name} ${label}: ${s.up?'BUY':'SELL'}\nTime ${lagos(at)} (Lagos)\nEntry ${s.entry.toFixed(d)}\nStop ${s.stop.toFixed(d)}\nTarget ${s.target}\nIntended risk ${s.risk.toFixed(d)} (1R)\nReward ${s.reward.toFixed(d)} (${s.r.toFixed(1)}R)\n${history(c,symbol,+g,s.up)}`);
+        sent.push(key);
+        open.push({symbol,g:+g,up:s.up,stop:s.stop,target:s.target,entry:s.entry,risk:s.risk,r:s.r,at,from:Math.floor(at/300)*300});
+      }catch(e){failed++;console.error(name,label,e.message)}
+    }
   }
   fs.writeFileSync('sent.json',JSON.stringify({sent:sent.slice(-200),open}));
   if(failed===total)process.exitCode=1;
