@@ -4,7 +4,7 @@ const MARKETS={frxEURUSD:'EURUSD',frxGBPUSD:'GBPUSD',frxXAUUSD:'Gold'};
 const FRAMES={3600:'1-hour',14400:'4-hour'};
 // Estimates: change to match your broker
 const SPREAD={frxEURUSD:0.0001,frxGBPUSD:0.00015,frxXAUUSD:0.35};
-const BUFFER=0.2,MIN_STOP=0.5,MIN_R=2;
+const BUFFER=0.2,MIN_STOP=0.5,MIN_R=1.5;
 
 async function send(text){
   const r=await fetch(`https://api.telegram.org/bot${token}/sendMessage`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({chat_id:chat,text})});
@@ -91,6 +91,7 @@ function history(c,symbol,g,up){
         open=open.filter(x=>x!==o);
       }
       const s=setup(c,SPREAD[symbol]),key=s&&`${symbol}-${g}-${s.epoch}`;
+      console.log(name,label,s?'setup found':'no setup',c.length,'candles');
       if(!s||sent.includes(key)||open.some(o=>o.symbol===symbol&&o.up===s.up))continue;
       await send(`${name} ${label}: ${s.up?'BUY':'SELL'}\nPrice ${s.now}\nStop ${s.stop.toFixed(dp)}\nTarget ${s.target}\n${s.r.toFixed(1)}R\n${history(c,symbol,+g,s.up)}`);
       sent.push(key);
