@@ -15,6 +15,7 @@ button{font:inherit;padding:8px 14px;border:1px solid var(--line);border-radius:
 button[aria-pressed=true]{background:var(--pick);color:var(--bg)}
 article{padding:14px 0;border-top:1px solid var(--line)}
 summary{padding:10px 0;font-weight:600}
+#alerts{white-space:pre-line;color:var(--fg);font-weight:600}
 .up b{color:var(--up)}.dn b{color:var(--dn)}
 .top{display:flex;justify-content:space-between;font-size:17px}
 .rule{position:relative;height:6px;margin:12px 0 6px;background:var(--line);border-radius:3px}
@@ -29,61 +30,97 @@ summary{padding:10px 0;font-weight:600}
 <nav id="tf"></nav>
 <nav id="min"></nav>
 <nav id="trend"></nav>
+<p id="alerts" role="alert"></p>
 <p id="stats"></p>
 <div id="history"></div>
-<p id="alerts" role="alert"></p>
 <main id="list"></main>
 <p><small>A setup is a candle that breaks the previous candle’s high or low, then returns inside it. Signals are not advice. Check prices with your broker before trading.</small></p>
 <script>
 const PAIRS='EURUSD GBPUSD USDJPY USDCHF USDCAD AUDUSD NZDUSD EURGBP EURJPY EURCHF EURCAD EURAUD EURNZD GBPJPY GBPCHF GBPCAD GBPAUD GBPNZD AUDJPY AUDCAD AUDCHF AUDNZD NZDJPY USDMXN'.split(' ');
 const METALS={XAUUSD:'Gold',XAGUSD:'Silver',XPTUSD:'Platinum',XPDUSD:'Palladium'};
+const CRYPTO={cryBTCUSD:'Bitcoin',cryETHUSD:'Ethereum'};
 const INDICES={OTC_SPC:'US 500',OTC_NDX:'US Tech 100',OTC_DJI:'Wall Street 30',OTC_FTSE:'UK 100',OTC_GDAXI:'Germany 40',OTC_FCHI:'France 40',OTC_SX5E:'Euro 50',OTC_N225:'Japan 225',OTC_HSI:'Hong Kong 50',OTC_AS51:'Australia 200'};
-const SYMS=[...PAIRS.map(p=>['frx'+p,p,'fx']),...Object.entries(METALS).map(([k,v])=>['frx'+k,v,'metal']),...Object.entries(INDICES).map(([k,v])=>[k,v,'index'])];
+const SYMS=[...PAIRS.map(p=>['frx'+p,p,'fx']),...Object.entries(METALS).map(([k,v])=>['frx'+k,v,'metal']),...Object.entries(CRYPTO).map(([k,v])=>[k,v,'crypto']),...Object.entries(INDICES).map(([k,v])=>[k,v,'index'])];
 let group='all',watch=new Set(),seen=new Set();
 try{watch=new Set(JSON.parse(localStorage.getItem('crtWatch'))||[])}catch{}
 const URL_='wss://api.derivws.com/trading/v1/options/ws/public';
 const $=id=>document.getElementById(id);
-let tf=86400,minR=0,results=[],busy=false,stopRun=()=>{};
-
-let trendOnly=false,last=0,lastSlot=0,log=[];
+let tf=86400,minR=1.5,results=[],busy=false,checking=false,stopRun=()=>{};
+let trendOnly=false,last=0,lastSlot=0,log=[],notes=[];
 try{log=JSON.parse(localStorage.getItem('crtLog'))||[]}catch{}
+const save=()=>{try{localStorage.setItem('crtLog',JSON.stringify(log))}catch{}};
 const HIGHER={900:14400,3600:86400,14400:86400};
+const NAMES={900:'15 min',3600:'1 hour',14400:'4-hour',86400:'Daily'};
 const trend=c=>{const x=c.slice(-21,-1).map(k=>+k.close);return x.length<20?0:Math.sign(x[19]-x.reduce((a,b)=>a+b)/20)};
-function settle(entries,pair,frame,c){
-  for(const e of entries){
-    if(e.result||e.pair!==pair||e.tf!==frame)continue;
-    if(+c[0].epoch>e.epoch){e.result='expired';continue}
+const when=t=>new Date(t*1000).toLocaleString('en-GB',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
+const span=s=>{const m=Math.max(0,Math.round(s/60));return m<60?`${m}m`:`${Math.floor(m/60)}h ${m%60}m`};
+const num=v=>+v.toFixed(v>1000?2:v>10?3:5);
+
+function note(text){
+  notes=[text,...notes].slice(0,5);
+  $('alerts').textContent=notes.join('\n');
+  navigator.vibrate?.(200);
+  try{if(Notification.permission==='granted')new Notification(text)}catch{}
+}
+function getCandles(symbol,granularity){
+  return new Promise(res=>{
+    const ws=new WebSocket(URL_);
+    const done=c=>{clearTimeout(t);ws.onclose=null;ws.close();res(c)};
+    const t=setTimeout(()=>done(null),20000);
+    ws.onopen=()=>ws.send(JSON.stringify({ticks_history:symbol,style:'candles',granularity,count:5000,end:'latest'}));
+    ws.onerror=ws.onclose=()=>done(null);
+    ws.onmessage=e=>done(JSON.parse(e.data).candles||null);
+  });
+}
+// Checks every open trade, whichever timeframe is selected
+async function check(){
+  if(checking)return;
+  checking=true;
+  const cache={};
+  for(const e of log.filter(e=>!e.result)){
+    const sym=SYMS.find(s=>s[1]===e.pair);
+    if(!sym)continue;
+    const g=e.tf===86400?3600:300,key=sym[0]+g;
+    if(!(key in cache))cache[key]=await getCandles(sym[0],g);
+    const c=cache[key];
+    if(!c||!c.length)continue;
+    const at=e.at||e.epoch+e.tf,from=Math.floor(at/g)*g;
+    if(+c[0].epoch>from){e.result='expired';continue}
     for(const k of c){
-      if(+k.epoch<=e.epoch)continue;
-      if(e.up?+k.low<=e.stop:+k.high>=e.stop){e.result='loss';break}
-      if(e.up?+k.high>=e.target:+k.low<=e.target){e.result='win';break}
+      if(+k.epoch<from)continue;
+      const lost=e.up?+k.low<=e.stop:+k.high>=e.stop;
+      const won=e.up?+k.high>=e.target:+k.low<=e.target;
+      if(!lost&&!won)continue;
+      e.result=lost?'loss':'win';e.hit=+k.epoch;
+      if(e.r>=minR)note(`${e.pair} ${e.up?'buy':'sell'} (${NAMES[e.tf]}): ${lost?'STOP HIT -1.0R':'TARGET HIT +'+e.r.toFixed(1)+'R'} at about ${when(e.hit)}, after ${span(e.hit-at)}`);
+      break;
     }
   }
+  save();checking=false;stats();
 }
 function record(found,frame){
   for(const x of found){
     if(x.forming||log.some(e=>e.pair===x.pair&&e.tf===frame&&e.epoch===x.epoch))continue;
-    log.push({pair:x.pair,tf:frame,epoch:x.epoch,up:x.up,stop:x.stop,target:x.target,r:x.r});
+    log.push({pair:x.pair,tf:frame,epoch:x.epoch,up:x.up,stop:x.stop,target:x.target,r:x.r,entry:x.now,at:Math.floor(Date.now()/1000)});
   }
   log=log.slice(-500);
 }
 function stats(){
-  const wins=log.filter(e=>e.result==='win'),losses=log.filter(e=>e.result==='loss');
-  const open=log.filter(e=>!e.result).length;
+  const picked=log.filter(e=>e.r>=minR);
+  const wins=picked.filter(e=>e.result==='win'),losses=picked.filter(e=>e.result==='loss'),open=picked.filter(e=>!e.result);
   const net=wins.reduce((t,e)=>t+e.r,0)-losses.length;
-  $('stats').textContent=`Tracked: ${wins.length} hit target, ${losses.length} hit stop, ${open} open. Net ${net.toFixed(1)}R before spread.`;
+  $('stats').textContent=`Tracked: ${wins.length} hit target, ${losses.length} hit stop, ${open.length} open. Net ${net.toFixed(1)}R before spread.`;
   const box=$('history');
   const shown=[...box.querySelectorAll('details')].map(d=>d.open);
-  const names={900:'15 min',3600:'1 hour',14400:'4-hour',86400:'Daily'};
   const row=e=>{
-    const d=e.up?'▲ Buy':'▼ Sell';
-    const when=new Date(e.epoch*1000).toLocaleString([],{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
-    const res=e.result==='win'?'+'+e.r.toFixed(1)+'R':'-1.0R';
-    const f=v=>+v.toFixed(5);
-    return `<article class="${e.result==='win'?'up':'dn'}"><div class="top"><strong>${e.pair} ${d}</strong><b>${res}</b></div><small>${names[e.tf]}, ${when}. Stop ${f(e.stop)}, target ${f(e.target)}</small></article>`;
+    const res=e.result==='win'?'+'+e.r.toFixed(1)+'R':e.result==='loss'?'-1.0R':'Open';
+    const at=e.at||e.epoch+e.tf;
+    const risk=e.entry?`Entry ${num(e.entry)}. Intended risk ${num(Math.abs(e.entry-e.stop))} (1R), planned reward ${e.r.toFixed(1)}R. `:`Planned reward ${e.r.toFixed(1)}R. `;
+    const hit=e.hit?` Hit about ${when(e.hit)}, after ${span(e.hit-at)}.`:'';
+    return `<article class="${e.result==='loss'?'dn':'up'}"><div class="top"><strong>${e.pair} ${e.up?'▲ Buy':'▼ Sell'}</strong><b>${res}</b></div><small>${NAMES[e.tf]}. ${risk}Stop ${num(e.stop)}, target ${num(e.target)}. Signal ${when(at)}.${hit}</small></article>`;
   };
-  const section=(title,list,i)=>`<details ${shown[i]?'open':''}><summary>${title} (${list.length})</summary>${[...list].sort((a,b)=>b.epoch-a.epoch).map(row).join('')||'<p>None yet.</p>'}</details>`;
-  box.innerHTML=section('Hit target',wins,0)+section('Hit stop',losses,1);
+  const section=(title,list,i)=>`<details ${shown[i]?'open':''}><summary>${title} (${list.length})</summary>${[...list].sort((a,b)=>(b.hit||b.epoch)-(a.hit||a.epoch)).map(row).join('')||'<p>None yet.</p>'}</details>`;
+  box.innerHTML=section('Hit target',wins,0)+section('Hit stop',losses,1)+section('Open',open,2);
 }
 function scan(pair,c){
   const out=[],n=c.length;
@@ -103,11 +140,10 @@ function scan(pair,c){
     const risk=up?now-stop:stop-now,reward=up?target-now:now-target;
     if(risk<=0||reward<=0)continue;
     const recent=c.slice(-15,-1),avg=recent.reduce((t,k)=>t+(+k.high-+k.low),0)/recent.length;
-    out.push({pair,up,forming,stop,target,now,r:reward/risk,epoch:+b.epoch,tight:risk<avg/4});
+    out.push({pair,up,forming,stop,target,now,risk,r:reward/risk,epoch:+b.epoch,tight:risk<avg/4});
   }
   return out;
 }
-
 function draw(){
   stats();
   const list=$('list');list.innerHTML='';
@@ -118,13 +154,12 @@ function draw(){
     const pos=Math.abs(s.now-s.stop)/Math.abs(s.target-s.stop)*100;
     list.insertAdjacentHTML('beforeend',`<article class="${s.up?'up':'dn'}">
 <div class="top"><strong>${s.pair}</strong><b>${s.up?'▲ Buy':'▼ Sell'} ${s.r.toFixed(1)}R</b></div>
-<small>${s.withTrend?'With the higher trend. ':'Not backed by the higher trend. '}${s.tight?'⚠ Very tight stop. ':''}${s.forming?'Forming, can still disappear':'Confirmed on the last closed candle'}. Price ${f(s.now)}</small>
+<small>${s.withTrend?'With the higher trend. ':'Not backed by the higher trend. '}${s.tight?'⚠ Very tight stop. ':''}${s.forming?'Forming, can still disappear':'Confirmed on the last closed candle'}. Price ${f(s.now)}. Intended risk ${f(s.risk)} (1R). Setup candle ${when(s.epoch)}</small>
 <div class="rule"><i style="left:${pos}%"></i></div>
 <div class="ends"><span>Stop ${f(s.stop)}</span><span>Target ${f(s.target)}</span></div>
 <p><button data-p="${s.pair}" aria-pressed="${watch.has(s.pair)}">${watch.has(s.pair)?'Watching':'Watch'}</button></p></article>`);
   }
 }
-
 function run(){
   stopRun();
   busy=true;results=[];draw();
@@ -136,7 +171,7 @@ function run(){
     if(done)return;
     busy=false;stopRun();
     $('status').textContent=ok?`${ok} of ${SYMS.length} markets checked at ${new Date().toLocaleTimeString()}. Rechecks every 5 minutes and after each candle closes.`:'Could not get prices from Deriv. Check your connection, turn off any ad blocker or VPN, then tap a timeframe.';
-    draw();
+    draw();check();
   };
   const next=()=>{
     clearTimeout(timer);
@@ -165,22 +200,17 @@ function run(){
       ok++;
       const name=SYMS[i][1];
       const found=scan(name,candles).map(x=>({...x,kind:SYMS[i][2],withTrend:dir===(x.up?1:-1)}));
-      settle(log,name,want,candles);record(found,want);
-      try{localStorage.setItem('crtLog',JSON.stringify(log))}catch{}
+      record(found,want);save();
       results.push(...found);found.forEach(alertFor);
     }
     i++;draw();next();
   };
 }
-
 function alertFor(s){
   const key=[tf,s.pair,s.up,s.stop,s.forming].join();
-  if(!watch.has(s.pair)||seen.has(key))return;
+  if(s.r<minR||!watch.has(s.pair)||seen.has(key))return;
   seen.add(key);
-  const text=`${s.pair}: ${s.up?'buy':'sell'} setup ${s.forming?'forming':'confirmed'} (${({900:'15 min',3600:'1 hour',14400:'4-hour',86400:'daily'})[tf]})`;
-  $('alerts').textContent=text;
-  navigator.vibrate?.(200);
-  try{if(Notification.permission==='granted')new Notification(text)}catch{}
+  note(`${s.pair}: ${s.up?'buy':'sell'} setup ${s.forming?'forming':'confirmed'} (${NAMES[tf]})`);
 }
 $('list').onclick=e=>{
   const p=e.target.dataset.p;if(!p)return;
@@ -188,7 +218,6 @@ $('list').onclick=e=>{
   try{localStorage.setItem('crtWatch',JSON.stringify([...watch]))}catch{}
   draw();
 };
-
 function choices(id,items,get,set){
   const box=$(id);
   for(const [label,v] of items){
@@ -198,10 +227,10 @@ function choices(id,items,get,set){
     box.append(b);
   }
 }
-choices('group',[['All','all'],['Watchlist','watch'],['Forex','fx'],['Metals','metal'],['Indices','index']],()=>group,v=>{group=v;draw()});
+choices('group',[['All','all'],['Watchlist','watch'],['Forex','fx'],['Metals','metal'],['Crypto','crypto'],['Indices','index']],()=>group,v=>{group=v;draw()});
 choices('trend',[['Any trend',false],['With trend only',true]],()=>trendOnly,v=>{trendOnly=v;draw()});
 choices('tf',[['15 min',900],['1 hour',3600],['4-hour',14400],['Daily',86400]],()=>tf,v=>{tf=v;run()});
-choices('min',[['All',0],['1R or more',1],['2R or more',2]],()=>minR,v=>{minR=v;draw()});
+choices('min',[['All',0],['1.5R or more',1.5],['2R or more',2]],()=>minR,v=>{minR=v;draw()});
 run();
 setInterval(()=>{if(!busy&&(Date.now()-last>=300000||Math.floor((Date.now()/1000-10)/tf)!==lastSlot))run()},10000);
 </script>
