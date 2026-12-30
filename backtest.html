@@ -23,7 +23,7 @@ const SYMS=[...FX.map(p=>['frx'+p,p,.00015]),['frxXAUUSD','Gold',.0001],['frxXAG
 ...'SPC:US 500,NDX:US Tech 100,DJI:Wall Street 30,FTSE:UK 100,GDAXI:Germany 40,FCHI:France 40,SX5E:Euro 50,N225:Japan 225,HSI:Hong Kong 50,AS51:Australia 200'.split(',').map(x=>{const [s,n]=x.split(':');return ['OTC_'+s,n,.0003]})];
 const TF={900:'15 min',3600:'1 hour',14400:'4-hour',86400:'Daily'},HIGHER={900:14400,3600:86400,14400:86400};
 const VARIANTS=[];
-for(const rules of ['Scanner','Alert'])for(const minR of [1.5,2])for(const trend of [false,true])VARIANTS.push({rules,minR,trend});
+for(const rules of ['Scanner','Alert','Wide'])for(const minR of [1.5,2,3])for(const trend of [false,true])VARIANTS.push({rules,minR,trend});
 
 // Trend of the last FINISHED higher-timeframe candle at time t
 function trendAt(h,g,t){
@@ -47,8 +47,13 @@ function backtest(c,h,hg,frac,v){
       for(let j=i-14;j<i;j++){const k=c[j],pc=+c[j-1].close;range+=Math.max(k.high-k.low,Math.abs(k.high-pc),Math.abs(k.low-pc))/14}
       stop=up?bl-.2*range:bh+.2*range+sp;
     }
+    if(v.rules==='Wide'&&(up?entry>stop:stop>entry)){
+      let avg=0;for(let j=i-14;j<i;j++)avg+=(c[j].high-c[j].low)/14;
+      const room=Math.max(Math.abs(entry-stop),Math.abs(target-entry)/3,avg/2);
+      stop=up?entry-room:entry+room;
+    }
     const risk=up?entry-stop:stop-entry,reward=up?target-entry:open-target;
-    if(!(risk>0&&risk>=.5*range&&reward/risk>=v.minR))continue;
+    if(!(risk>0&&risk>=.5*range&&reward/risk>=v.minR-.001))continue;
     let r=null,j=i;
     for(;j<i+30;j++){
       const hiP=+c[j].high+(up?0:sp),loP=+c[j].low+(up?0:sp);
