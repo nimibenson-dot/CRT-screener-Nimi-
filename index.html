@@ -140,7 +140,8 @@ function scan(pair,c){
     const risk=up?now-stop:stop-now,reward=up?target-now:now-target;
     if(risk<=0||reward<=0)continue;
     const recent=c.slice(-15,-1),avg=recent.reduce((t,k)=>t+(+k.high-+k.low),0)/recent.length;
-    out.push({pair,up,forming,stop,target,now,risk,r:reward/risk,epoch:+b.epoch,tight:risk<avg/4});
+    const room=Math.max(risk,reward/3,avg/2); // wider stop: R never above 3
+    out.push({pair,up,forming,stop:up?now-room:now+room,target,now,risk:room,r:+(reward/room).toFixed(2),epoch:+b.epoch,tight:false});
   }
   return out;
 }
@@ -230,7 +231,7 @@ function choices(id,items,get,set){
 choices('group',[['All','all'],['Watchlist','watch'],['Forex','fx'],['Metals','metal'],['Crypto','crypto'],['Indices','index']],()=>group,v=>{group=v;draw()});
 choices('trend',[['Any trend',false],['With trend only',true]],()=>trendOnly,v=>{trendOnly=v;draw()});
 choices('tf',[['15 min',900],['1 hour',3600],['4-hour',14400],['Daily',86400]],()=>tf,v=>{tf=v;run()});
-choices('min',[['All',0],['1.5R or more',1.5],['2R or more',2]],()=>minR,v=>{minR=v;draw()});
+choices('min',[['All',0],['1.5R or more',1.5],['2R or more',2],['3R',3]],()=>minR,v=>{minR=v;draw()});
 run();
 setInterval(()=>{if(!busy&&(Date.now()-last>=300000||Math.floor((Date.now()/1000-10)/tf)!==lastSlot))run()},10000);
 </script>
