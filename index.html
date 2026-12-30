@@ -235,5 +235,3 @@ choices('min',[['All',0],['1.5R or more',1.5],['2R or more',2],['3R',3]],()=>min
 run();
 setInterval(()=>{if(!busy&&(Date.now()-last>=300000||Math.floor((Date.now()/1000-10)/tf)!==lastSlot))run()},10000);
 </script>
-</body>
-</html>
